@@ -27,10 +27,29 @@ struct ChainParams {
     uint16_t default_port;
 };
 
+// Pirate is built on Komodo's asset-chain framework: chainparams.cpp's
+// static CMainParams/CTestNetParams pchMessageStart/nDefaultPort values
+// (what this used to hardcode) are NOT what actually ends up on the wire.
+// For any non-KMD chain, komodo_utils.cpp's komodo_port() hashes the chain's
+// fixed name/supply/params into a P2P port and ASSETCHAINS_MAGIC at startup,
+// and chainparams.cpp then overwrites pchMessageStart from that computed
+// magic (see the `if (!chainName.isKMD())` block). pirated prints the
+// result once on startup:
+//   >>>>>>>>>> PIRATE: p2p.<port> rpc.<port> magic.<hex> ...
+// Mainnet's values below came from that exact line on a real running node
+// (2026-08-10) and decompose as pchMessageStart[i] = (magic >> 8*i) & 0xff:
+// magic 0x17b6e058 -> bytes {0x58, 0xe0, 0xb6, 0x17}. Since none of the
+// hashed inputs are configurable, this should be identical on every real
+// Pirate mainnet node - not specific to the node it was read from.
+//
+// Testnet's equivalent hasn't been confirmed the same way and is left as
+// the (very likely also wrong, same reasoning) static default until it is -
+// grep a testnet pirated's own startup log for the same ">>>>>>>>>>" line
+// before trusting it.
 inline ChainParams GetChainParams(ChainNet net) {
     switch (net) {
-        case ChainNet::Main: return {{0xf9, 0xee, 0xe4, 0x8d}, 7770};
-        case ChainNet::Test: return {{0x5a, 0x1f, 0x7e, 0x62}, 17770};
+        case ChainNet::Main: return {{0x58, 0xe0, 0xb6, 0x17}, 45452};
+        case ChainNet::Test: return {{0x5a, 0x1f, 0x7e, 0x62}, 17770};  // UNVERIFIED, see above
     }
     return {{0, 0, 0, 0}, 0};
 }

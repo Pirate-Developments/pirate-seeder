@@ -62,8 +62,9 @@ public:
     std::string client_subversion;
 
     AddrReport GetReport() const;
-    // `expected_port` is the chain's default P2P port (e.g. 7770 for
-    // mainnet) - a peer answering on any other port is never reported good.
+    // `expected_port` is the chain's default P2P port (45452 for mainnet -
+    // see wire.h's GetChainParams for why that isn't the more commonly
+    // quoted 7770) - a peer answering on any other port is never reported good.
     bool IsGood(uint16_t expected_port) const;
     int GetBanTime(uint16_t expected_port) const;
     int GetIgnoreTime() const;
