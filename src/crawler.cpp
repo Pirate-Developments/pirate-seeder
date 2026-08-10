@@ -1,0 +1,305 @@
+// Copyright (c) 2009-2012 The Bitcoin developers
+// Copyright (c) 2024 The Pirate Chain developers
+// Distributed under the MIT software license, see the accompanying
+// file LICENSE or https://www.opensource.org/licenses/mit-license.php.
+
+#include "crawler.h"
+
+#include <event2/buffer.h>
+#include <event2/bufferevent.h>
+#include <event2/thread.h>
+#include <random>
+
+namespace seeder {
+
+struct Crawler::Session {
+    Crawler* owner = nullptr;
+    CrawlResult target;
+    struct bufferevent* bev = nullptr;
+    std::vector<uint8_t> inbuf;
+    bool want_addr = false;
+    bool done = false;
+    bool success = false;
+    int ban_seconds = 0;
+    int32_t client_version = 0;
+    std::string subver;
+    int32_t start_height = 0;
+    uint64_t nonce = 0;
+    std::vector<DiscoveredAddr> learned;
+    int dial_fd = -1;  // set by a dial worker before handoff to the loop thread
+};
+
+namespace {
+uint64_t RandomNonce() {
+    static thread_local std::mt19937_64 rng(std::random_device{}());
+    return rng();
+}
+}  // namespace
+
+Crawler::Crawler(Options opts, AddrDb& db) : m_opts(std::move(opts)), m_db(db) {}
+
+Crawler::~Crawler() {
+    if (m_refill_timer) event_free(m_refill_timer);
+    if (m_base) event_base_free(m_base);
+}
+
+void Crawler::Stop() {
+    m_stopping = true;
+    if (m_base) event_base_loopexit(m_base, nullptr);
+}
+
+void Crawler::Run(int dial_threads) {
+    evthread_use_pthreads();
+    m_base = event_base_new();
+
+    for (int i = 0; i < dial_threads; i++) m_dial_threads.emplace_back([this] { DialWorkerLoop(); });
+
+    struct timeval tv{1, 0};
+    m_refill_timer = event_new(m_base, -1, EV_PERSIST, &Crawler::RefillTimerCb, this);
+    event_add(m_refill_timer, &tv);
+
+    event_base_dispatch(m_base);
+
+    {
+        std::lock_guard<std::mutex> lock(m_dial_queue_mutex);
+        m_stopping = true;
+    }
+    m_dial_queue_cv.notify_all();
+    for (auto& t : m_dial_threads) t.join();
+
+    // Anything still in flight when the loop exited never got to
+    // FinishSession - clean it up explicitly rather than leaking it.
+    for (Session* s : m_sessions) {
+        if (s->bev) bufferevent_free(s->bev);
+        delete s;
+    }
+    m_sessions.clear();
+}
+
+void Crawler::RefillTimerCb(evutil_socket_t, short, void* arg) {
+    static_cast<Crawler*>(arg)->ScheduleMore();
+}
+
+void Crawler::ScheduleMore() {
+    int capacity = m_opts.max_concurrent - m_in_flight.load();
+    if (capacity <= 0) return;
+
+    std::vector<CrawlResult> targets;
+    int wait_hint = 5;
+    m_db.GetMany(targets, capacity, wait_hint);
+
+    std::vector<Service> skip;
+    for (const auto& target : targets) {
+        Network net = target.service.GetNetwork();
+        if (net == Network::Tor && !GetProxy(Network::Tor)) {
+            skip.push_back(target.service);
+            continue;
+        }
+        if (net == Network::I2P && (!m_sam || !m_sam->Valid())) {
+            skip.push_back(target.service);
+            continue;
+        }
+        m_in_flight++;
+        StartSession(target);
+    }
+    if (!skip.empty()) m_db.SkipMany(skip);
+}
+
+void Crawler::StartSession(const CrawlResult& target) {
+    auto* s = new Session();
+    s->owner = this;
+    s->target = target;
+    s->want_addr = target.our_last_success + 86400 < time(nullptr);
+    s->nonce = RandomNonce();
+    m_sessions.insert(s);
+
+    Network net = target.service.GetNetwork();
+    bool needs_worker_dial = net == Network::Tor || net == Network::I2P || GetProxy(net).has_value();
+
+    if (needs_worker_dial) {
+        std::lock_guard<std::mutex> lock(m_dial_queue_mutex);
+        m_dial_queue.push_back({s});
+        m_dial_queue_cv.notify_one();
+        return;
+    }
+
+    s->bev = bufferevent_socket_new(m_base, -1, BEV_OPT_CLOSE_ON_FREE);
+    bufferevent_setcb(s->bev, &Crawler::ReadCb, nullptr, &Crawler::EventCb, s);
+    struct timeval tv{m_opts.timeout_seconds, 0};
+    bufferevent_set_timeouts(s->bev, &tv, &tv);
+    bufferevent_enable(s->bev, EV_READ | EV_WRITE);
+
+    struct sockaddr_storage ss{};
+    socklen_t len = sizeof(ss);
+    target.service.GetSockAddr(&ss, &len);
+    if (bufferevent_socket_connect(s->bev, reinterpret_cast<struct sockaddr*>(&ss), len) < 0) {
+        FinishSession(s);
+    }
+}
+
+void Crawler::DialWorkerLoop() {
+    for (;;) {
+        PendingDial pd;
+        {
+            std::unique_lock<std::mutex> lock(m_dial_queue_mutex);
+            m_dial_queue_cv.wait(lock, [this] { return m_stopping.load() || !m_dial_queue.empty(); });
+            if (m_stopping && m_dial_queue.empty()) return;
+            pd = m_dial_queue.front();
+            m_dial_queue.pop_front();
+        }
+
+        Session* s = pd.session;
+        Network net = s->target.service.GetNetwork();
+        int timeout_ms = (net == Network::Tor ? m_opts.tor_timeout_seconds : m_opts.timeout_seconds) * 1000;
+        Socket sock;
+
+        if (net == Network::I2P) {
+            if (auto stream = m_sam->Connect(s->target.service.Addr().ToString(), timeout_ms)) sock = std::move(*stream);
+        } else if (auto proxy = GetProxy(net)) {
+            Socket psock = ConnectSocketBlocking(*proxy, timeout_ms);
+            if (psock.Valid() && Socks5Handshake(psock.Get(), s->target.service, timeout_ms)) sock = std::move(psock);
+        }
+
+        s->dial_fd = sock.Release();
+        event_base_once(m_base, -1, EV_TIMEOUT, &Crawler::DialCompleteCb, s, nullptr);
+    }
+}
+
+void Crawler::DialCompleteCb(evutil_socket_t, short, void* arg) {
+    auto* s = static_cast<Session*>(arg);
+    Crawler* self = s->owner;
+    if (s->dial_fd < 0) {
+        self->FinishSession(s);
+        return;
+    }
+    s->bev = bufferevent_socket_new(self->m_base, s->dial_fd, BEV_OPT_CLOSE_ON_FREE);
+    bufferevent_setcb(s->bev, &Crawler::ReadCb, nullptr, &Crawler::EventCb, s);
+    struct timeval tv{self->m_opts.timeout_seconds, 0};
+    bufferevent_set_timeouts(s->bev, &tv, &tv);
+    bufferevent_enable(s->bev, EV_READ | EV_WRITE);
+
+    auto payload = BuildVersionPayload(s->target.service, s->nonce, self->m_opts.user_agent);
+    auto msg = BuildMessage(GetChainParams(self->m_opts.chain).magic, "version", payload);
+    bufferevent_write(s->bev, msg.data(), msg.size());
+}
+
+void Crawler::ReadCb(struct bufferevent*, void* arg) {
+    auto* s = static_cast<Session*>(arg);
+    s->owner->OnReadable(s);
+}
+
+void Crawler::EventCb(struct bufferevent*, short events, void* arg) {
+    auto* s = static_cast<Session*>(arg);
+    s->owner->OnEvent(s, events);
+}
+
+void Crawler::OnEvent(Session* s, short events) {
+    if (events & BEV_EVENT_CONNECTED) {
+        auto payload = BuildVersionPayload(s->target.service, s->nonce, m_opts.user_agent);
+        auto msg = BuildMessage(GetChainParams(m_opts.chain).magic, "version", payload);
+        bufferevent_write(s->bev, msg.data(), msg.size());
+        return;
+    }
+    if (events & (BEV_EVENT_ERROR | BEV_EVENT_EOF | BEV_EVENT_TIMEOUT)) {
+        FinishSession(s);
+    }
+}
+
+void Crawler::OnReadable(Session* s) {
+    struct evbuffer* input = bufferevent_get_input(s->bev);
+    size_t len = evbuffer_get_length(input);
+    if (len > 0) {
+        size_t old_size = s->inbuf.size();
+        s->inbuf.resize(old_size + len);
+        evbuffer_remove(input, s->inbuf.data() + old_size, len);
+    }
+
+    try {
+        while (auto msg = TakeMessage(s->inbuf, GetChainParams(m_opts.chain).magic)) {
+            ProcessMessage(s, msg->command, msg->payload);
+            if (s->done) break;
+        }
+    } catch (const std::exception&) {
+        s->ban_seconds = 100000;  // malformed/checksum-failing traffic: treat like the original's hard ban
+        s->done = true;
+    }
+
+    if (s->done) FinishSession(s);
+}
+
+void Crawler::ProcessMessage(Session* s, const std::string& command, const std::vector<uint8_t>& payload) {
+    const auto magic = GetChainParams(m_opts.chain).magic;
+
+    if (command == "version") {
+        VersionPayload v;
+        try {
+            v = ParseVersionPayload(payload);
+        } catch (const std::exception&) {
+            s->ban_seconds = 100000;
+            s->done = true;
+            return;
+        }
+        s->client_version = v.version;
+        s->subver = v.subver;
+        s->start_height = v.start_height;
+        auto sendaddrv2 = BuildMessage(magic, "sendaddrv2");
+        bufferevent_write(s->bev, sendaddrv2.data(), sendaddrv2.size());
+        auto verack = BuildMessage(magic, "verack");
+        bufferevent_write(s->bev, verack.data(), verack.size());
+        return;
+    }
+
+    if (command == "verack") {
+        if (s->want_addr) {
+            auto getaddr = BuildMessage(magic, "getaddr");
+            bufferevent_write(s->bev, getaddr.data(), getaddr.size());
+        } else {
+            s->success = true;
+            s->done = true;
+        }
+        return;
+    }
+
+    if (command == "addr" || command == "addrv2") {
+        std::vector<AddrEntry> entries;
+        try {
+            entries = command == "addr" ? ParseAddrPayload(payload) : ParseAddrV2Payload(payload);
+        } catch (const std::exception&) {
+            s->ban_seconds = 100000;
+            s->done = true;
+            return;
+        }
+        int64_t now = time(nullptr);
+        for (auto& e : entries) {
+            uint32_t t = e.time;
+            if (t <= 100000000 || t > now + 600) t = static_cast<uint32_t>(now - 5 * 86400);
+            if (static_cast<int64_t>(t) > now - 604800) s->learned.push_back({e.addr, e.services, t});
+            if (s->learned.size() > 1000) break;
+        }
+        s->success = true;
+        s->done = true;
+        return;
+    }
+    // Unrecognized commands (ping, sporks, etc.) are simply ignored - a
+    // crawler only needs the version/verack/addr exchange.
+}
+
+void Crawler::FinishSession(Session* s) {
+    CrawlResult r;
+    r.service = s->target.service;
+    r.good = s->success;
+    r.ban_seconds = s->ban_seconds;
+    r.height = s->start_height;
+    r.client_version = s->client_version;
+    r.client_subversion = s->subver;
+    r.our_last_success = s->target.our_last_success;
+    m_db.ResultMany({r});
+    if (!s->learned.empty()) m_db.Add(s->learned);
+
+    m_sessions.erase(s);
+    if (s->bev) bufferevent_free(s->bev);
+    delete s;
+    m_in_flight--;
+}
+
+}  // namespace seeder
