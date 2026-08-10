@@ -40,6 +40,7 @@ struct Options {
     bool testnet = false;
     bool wipe_ban = false;
     bool wipe_ignore = false;
+    bool debug = false;
     std::string tor_proxy;
     std::string ipv4_proxy;
     std::string ipv6_proxy;
@@ -72,6 +73,9 @@ void PrintHelp(const char* argv0) {
             "      --testnet           Use testnet parameters\n"
             "      --wipeban           Clear the persisted ban list on startup\n"
             "      --wipeignore        Clear persisted ignore timers on startup\n"
+            "      --debug             Log one line per finished crawl session to stderr\n"
+            "                          (peer, good/bad, why it ended) - for diagnosing a\n"
+            "                          seeder that's running but never marking anything good\n"
             "  -?, --help              Show this text\n",
             argv0);
 }
@@ -96,6 +100,7 @@ Options ParseArgs(int argc, char** argv) {
         {"testnet", no_argument, nullptr, 1005},
         {"wipeban", no_argument, nullptr, 1006},
         {"wipeignore", no_argument, nullptr, 1007},
+        {"debug", no_argument, nullptr, 1008},
         {"help", no_argument, nullptr, '?'},
         {nullptr, 0, nullptr, 0},
     };
@@ -131,6 +136,7 @@ Options ParseArgs(int argc, char** argv) {
             case 1005: o.testnet = true; break;
             case 1006: o.wipe_ban = true; break;
             case 1007: o.wipe_ignore = true; break;
+            case 1008: o.debug = true; break;
             case '?': show_help = true; break;
         }
     }
@@ -282,6 +288,7 @@ int main(int argc, char** argv) {
     Crawler::Options crawl_opts;
     crawl_opts.chain = chain;
     crawl_opts.max_concurrent = o.crawl_threads;
+    crawl_opts.debug = o.debug;
     Crawler crawler(crawl_opts, db);
     crawler.SetSamSession(std::move(sam));
     std::thread crawler_thread([&] { crawler.Run(o.dial_threads); });

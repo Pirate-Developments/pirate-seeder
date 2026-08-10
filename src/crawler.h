@@ -43,6 +43,12 @@ public:
         int timeout_seconds = 30;
         int tor_timeout_seconds = 120;
         std::string user_agent = "/pirate-seeder:1.0.0/";
+        // Logs one line per finished crawl session to stderr: the peer,
+        // why the session ended (connect refused/timed out/EOF/protocol
+        // error), and what (if anything) was learned. Off by default since
+        // it's one line per attempted peer; turn on to diagnose a seeder
+        // that's running but not marking anything good.
+        bool debug = false;
     };
 
     Crawler(Options opts, AddrDb& db);

@@ -5,6 +5,8 @@
 
 #include "crawler.h"
 
+#include <cstdio>
+#include <cstring>
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>
 #include <event2/thread.h>
@@ -27,6 +29,7 @@ struct Crawler::Session {
     uint64_t nonce = 0;
     std::vector<DiscoveredAddr> learned;
     int dial_fd = -1;  // set by a dial worker before handoff to the loop thread
+    std::string end_reason;  // debug-only: why the session ended
 };
 
 namespace {
@@ -133,6 +136,10 @@ void Crawler::StartSession(const CrawlResult& target) {
     socklen_t len = sizeof(ss);
     target.service.GetSockAddr(&ss, &len);
     if (bufferevent_socket_connect(s->bev, reinterpret_cast<struct sockaddr*>(&ss), len) < 0) {
+        // A synchronous failure here (e.g. no local route to an IPv6 peer at
+        // all) never reaches OnEvent, so no BEV_EVENT_* fires to record a reason.
+        s->end_reason = std::string("connect() failed synchronously: ") +
+                         evutil_socket_error_to_string(EVUTIL_SOCKET_ERROR());
         FinishSession(s);
     }
 }
@@ -161,6 +168,8 @@ void Crawler::DialWorkerLoop() {
         }
 
         s->dial_fd = sock.Release();
+        if (s->dial_fd < 0)
+            s->end_reason = (net == Network::I2P) ? "SAM connect failed" : "SOCKS5 connect/handshake failed";
         event_base_once(m_base, -1, EV_TIMEOUT, &Crawler::DialCompleteCb, s, nullptr);
     }
 }
@@ -200,7 +209,19 @@ void Crawler::OnEvent(Session* s, short events) {
         bufferevent_write(s->bev, msg.data(), msg.size());
         return;
     }
-    if (events & (BEV_EVENT_ERROR | BEV_EVENT_EOF | BEV_EVENT_TIMEOUT)) {
+    if (events & BEV_EVENT_ERROR) {
+        int err = EVUTIL_SOCKET_ERROR();
+        s->end_reason = std::string("socket error: ") + evutil_socket_error_to_string(err);
+        FinishSession(s);
+        return;
+    }
+    if (events & BEV_EVENT_TIMEOUT) {
+        s->end_reason = s->client_version ? "timed out waiting for verack/addr" : "timed out waiting for version (connected but peer sent nothing)";
+        FinishSession(s);
+        return;
+    }
+    if (events & BEV_EVENT_EOF) {
+        s->end_reason = s->client_version ? "peer closed connection after version" : "peer closed connection before sending version";
         FinishSession(s);
     }
 }
@@ -219,8 +240,9 @@ void Crawler::OnReadable(Session* s) {
             ProcessMessage(s, msg->command, msg->payload);
             if (s->done) break;
         }
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
         s->ban_seconds = 100000;  // malformed/checksum-failing traffic: treat like the original's hard ban
+        s->end_reason = std::string("malformed message: ") + e.what();
         s->done = true;
     }
 
@@ -255,6 +277,7 @@ void Crawler::ProcessMessage(Session* s, const std::string& command, const std::
             bufferevent_write(s->bev, getaddr.data(), getaddr.size());
         } else {
             s->success = true;
+            s->end_reason = "ok (handshake only, addr not requested this cycle)";
             s->done = true;
         }
         return;
@@ -264,8 +287,9 @@ void Crawler::ProcessMessage(Session* s, const std::string& command, const std::
         std::vector<AddrEntry> entries;
         try {
             entries = command == "addr" ? ParseAddrPayload(payload) : ParseAddrV2Payload(payload);
-        } catch (const std::exception&) {
+        } catch (const std::exception& e) {
             s->ban_seconds = 100000;
+            s->end_reason = std::string("malformed ") + command + ": " + e.what();
             s->done = true;
             return;
         }
@@ -277,6 +301,7 @@ void Crawler::ProcessMessage(Session* s, const std::string& command, const std::
             if (s->learned.size() > 1000) break;
         }
         s->success = true;
+        s->end_reason = "ok (" + command + ", " + std::to_string(s->learned.size()) + " addrs)";
         s->done = true;
         return;
     }
@@ -285,6 +310,12 @@ void Crawler::ProcessMessage(Session* s, const std::string& command, const std::
 }
 
 void Crawler::FinishSession(Session* s) {
+    if (m_opts.debug) {
+        if (s->end_reason.empty()) s->end_reason = "unknown (no event recorded)";
+        fprintf(stderr, "[pirate-seeder debug] %s good=%d ban=%d subver=%s reason=%s\n",
+                s->target.service.ToStringIPPort().c_str(), s->success, s->ban_seconds,
+                s->subver.empty() ? "-" : s->subver.c_str(), s->end_reason.c_str());
+    }
     CrawlResult r;
     r.service = s->target.service;
     r.good = s->success;
