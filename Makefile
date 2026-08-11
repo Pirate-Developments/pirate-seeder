@@ -4,7 +4,7 @@
 
 CXX      ?= g++
 CXXSTD   := -std=c++17
-PKGS     := openssl libevent libevent_pthreads
+PKGS     := openssl libevent libevent_pthreads libevent_openssl
 PKG_CFLAGS := $(shell pkg-config --cflags $(PKGS))
 PKG_LIBS   := $(shell pkg-config --libs $(PKGS))
 

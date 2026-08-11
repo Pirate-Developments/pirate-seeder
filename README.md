@@ -11,8 +11,10 @@ through a SOCKS5 proxy.
 
 ## Features
 
-* Connects outbound to known peers, does the version/verack handshake, and
-  asks for their address book (`getaddr`/`addr`/`addrv2`) to discover more.
+* Connects outbound to known peers over TLS 1.3 (TreasureChest enforces TLS
+  on P2P connections by default and drops plaintext ones), does the
+  version/verack handshake, and asks for their address book
+  (`getaddr`/`addr`/`addrv2`) to discover more.
 * Understands modern Tor v3 (`.onion`) and I2P (`.b32.i2p`) addresses via
   `addrv2` (BIP155), not just IPv4/IPv6.
 * Scores each peer's reliability over exponentially-weighted 2h/8h/1d/1w/1M
@@ -192,8 +194,12 @@ didn't need reinventing - what changed is the implementation: modern C++17
 throughout, libevent instead of a thread per crawled connection, BIP155
 (`addrv2`) address support so Tor v3 and I2P peers can actually be
 represented and gossiped (the old fixed 16-byte address format they came
-from physically can't hold either), and an I2P SAM client for crawling I2P
-peers directly.
+from physically can't hold either), an I2P SAM client for crawling I2P
+peers directly, and TLS on every direct/proxied P2P connection (via
+libevent's OpenSSL bufferevent wrapper) since TreasureChest's `net.cpp`
+enforces it by default and closes the socket on a failed handshake with no
+plaintext fallback - a plaintext-only crawler simply can't reach real peers
+on this network.
 
 ## License
 

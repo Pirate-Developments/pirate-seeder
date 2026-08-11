@@ -9,7 +9,9 @@
 #include <cstring>
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>
+#include <event2/bufferevent_ssl.h>
 #include <event2/thread.h>
+#include <openssl/err.h>
 #include <random>
 
 namespace seeder {
@@ -39,11 +41,27 @@ uint64_t RandomNonce() {
 }
 }  // namespace
 
-Crawler::Crawler(Options opts, AddrDb& db) : m_opts(std::move(opts)), m_db(db) {}
+Crawler::Crawler(Options opts, AddrDb& db) : m_opts(std::move(opts)), m_db(db) {
+    m_tls_ctx = SSL_CTX_new(TLS_client_method());
+    if (!m_tls_ctx) {
+        fprintf(stderr, "pirate-seeder: SSL_CTX_new failed, cannot crawl (TLS is mandatory on this network)\n");
+        abort();
+    }
+    SSL_CTX_set_min_proto_version(m_tls_ctx, TLS1_3_VERSION);
+    // No CA to validate a peer's self-signed cert against, and pirated
+    // doesn't ask for one back - see the TLS note atop crawler.h.
+    SSL_CTX_set_verify(m_tls_ctx, SSL_VERIFY_NONE, nullptr);
+}
 
 Crawler::~Crawler() {
     if (m_refill_timer) event_free(m_refill_timer);
     if (m_base) event_base_free(m_base);
+    if (m_tls_ctx) SSL_CTX_free(m_tls_ctx);
+}
+
+struct bufferevent* Crawler::NewTlsBufferevent(evutil_socket_t fd) {
+    SSL* ssl = SSL_new(m_tls_ctx);
+    return bufferevent_openssl_socket_new(m_base, fd, ssl, BUFFEREVENT_SSL_CONNECTING, BEV_OPT_CLOSE_ON_FREE);
 }
 
 void Crawler::Stop() {
@@ -126,7 +144,7 @@ void Crawler::StartSession(const CrawlResult& target) {
         return;
     }
 
-    s->bev = bufferevent_socket_new(m_base, -1, BEV_OPT_CLOSE_ON_FREE);
+    s->bev = NewTlsBufferevent(-1);
     bufferevent_setcb(s->bev, &Crawler::ReadCb, nullptr, &Crawler::EventCb, s);
     struct timeval tv{m_opts.timeout_seconds, 0};
     bufferevent_set_timeouts(s->bev, &tv, &tv);
@@ -181,15 +199,16 @@ void Crawler::DialCompleteCb(evutil_socket_t, short, void* arg) {
         self->FinishSession(s);
         return;
     }
-    s->bev = bufferevent_socket_new(self->m_base, s->dial_fd, BEV_OPT_CLOSE_ON_FREE);
+    // The proxy-dialed socket is already TCP-connected, but the TLS
+    // handshake with the actual peer still needs to happen on top of it -
+    // BUFFEREVENT_SSL_CONNECTING performs that handshake regardless of how
+    // the underlying fd got connected, and fires BEV_EVENT_CONNECTED (below,
+    // in OnEvent) once it completes, same as the direct-connect path.
+    s->bev = self->NewTlsBufferevent(s->dial_fd);
     bufferevent_setcb(s->bev, &Crawler::ReadCb, nullptr, &Crawler::EventCb, s);
     struct timeval tv{self->m_opts.timeout_seconds, 0};
     bufferevent_set_timeouts(s->bev, &tv, &tv);
     bufferevent_enable(s->bev, EV_READ | EV_WRITE);
-
-    auto payload = BuildVersionPayload(s->target.service, s->nonce, self->m_opts.user_agent);
-    auto msg = BuildMessage(GetChainParams(self->m_opts.chain).magic, "version", payload);
-    bufferevent_write(s->bev, msg.data(), msg.size());
 }
 
 void Crawler::ReadCb(struct bufferevent*, void* arg) {
@@ -210,8 +229,15 @@ void Crawler::OnEvent(Session* s, short events) {
         return;
     }
     if (events & BEV_EVENT_ERROR) {
-        int err = EVUTIL_SOCKET_ERROR();
-        s->end_reason = std::string("socket error: ") + evutil_socket_error_to_string(err);
+        unsigned long ssl_err = bufferevent_get_openssl_error(s->bev);
+        if (ssl_err) {
+            char buf[256];
+            ERR_error_string_n(ssl_err, buf, sizeof(buf));
+            s->end_reason = std::string("TLS error: ") + buf;
+        } else {
+            int err = EVUTIL_SOCKET_ERROR();
+            s->end_reason = std::string("socket error: ") + evutil_socket_error_to_string(err);
+        }
         FinishSession(s);
         return;
     }

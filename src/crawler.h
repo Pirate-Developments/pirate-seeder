@@ -15,6 +15,19 @@
 // resulting connected socket off to the same async per-connection state
 // machine used for direct connections - the P2P protocol handling is
 // written once regardless of how the socket was obtained.
+//
+// Every session speaks TLS 1.3, not plaintext: TreasureChest's net.cpp
+// enforces TLS on P2P connections by default (-tlsenforcement=true) and
+// closes the socket outright on a failed handshake, with no plaintext
+// fallback unless the peer is explicitly allowlisted on the *remote* end
+// via -plaintextpeer - not something this seeder can rely on for the
+// general network. Every bufferevent this crawler creates is therefore an
+// OpenSSL-wrapped one (BUFFEREVENT_SSL_CONNECTING), for both the direct and
+// the proxied-dial path. Certificate validation is off (SSL_VERIFY_NONE),
+// matching pirated's own default (-tlsvalidate=false, and its
+// SSL_VERIFY_PEER is not combined with FAIL_IF_NO_PEER_CERT, so it accepts
+// a client that presents no certificate) - the self-signed certs peers
+// generate for themselves have no CA to validate against anyway.
 
 #pragma once
 
@@ -24,6 +37,7 @@
 #include <event2/bufferevent.h>
 #include <event2/event.h>
 #include <mutex>
+#include <openssl/ssl.h>
 #include <optional>
 #include <set>
 #include <thread>
@@ -79,6 +93,10 @@ private:
     void OnEvent(Session* s, short events);
     void ProcessMessage(Session* s, const std::string& command, const std::vector<uint8_t>& payload);
 
+    // Wraps `fd` (or -1, to be connected later via bufferevent_socket_connect
+    // on the returned bufferevent) in a client-mode TLS bufferevent.
+    struct bufferevent* NewTlsBufferevent(evutil_socket_t fd);
+
     // Blocking-dial worker loop (SOCKS5/SAM only).
     void DialWorkerLoop();
     struct PendingDial {
@@ -90,6 +108,7 @@ private:
     struct event_base* m_base = nullptr;
     struct event* m_refill_timer = nullptr;
     std::optional<SamSession> m_sam;
+    SSL_CTX* m_tls_ctx = nullptr;
 
     std::atomic<int> m_in_flight{0};
     std::atomic<bool> m_stopping{false};
