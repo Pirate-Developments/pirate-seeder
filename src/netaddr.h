@@ -198,4 +198,10 @@ Socket ConnectSocketBlocking(const Service& addr, int timeout_ms);
 // an already-connected socket to a SOCKS5 proxy. Blocks up to `timeout_ms`.
 bool Socks5Handshake(int fd, const Service& dest, int timeout_ms);
 
+// Blocking send/receive helpers shared by every blocking-worker-pool user
+// (SOCKS5, SAM, and the RPC client) - poll()-based, see ConnectSocketBlocking
+// above for why not select().
+bool SendAll(int fd, const void* data, size_t len);
+bool RecvExact(int fd, void* buf, size_t len, int timeout_ms);
+
 }  // namespace seeder

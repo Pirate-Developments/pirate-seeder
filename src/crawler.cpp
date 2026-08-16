@@ -65,6 +65,11 @@ void Crawler::SetSamSession(std::optional<SamSession> sam, Service sam_addr, int
     m_sam_connect_timeout_ms = timeout_ms;
 }
 
+void Crawler::SetRpcCredentials(std::optional<RpcCredentials> creds, bool tor_proxy_explicit) {
+    m_rpc_creds = std::move(creds);
+    m_tor_proxy_explicit = tor_proxy_explicit;
+}
+
 Crawler::~Crawler() {
     if (m_refill_timer) event_free(m_refill_timer);
     if (m_base) event_base_free(m_base);
@@ -253,6 +258,36 @@ void Crawler::I2PReconnectLoop() {
     while (!m_stopping) {
         for (int i = 0; i < kRetryIntervalSeconds && !m_stopping; i++) std::this_thread::sleep_for(std::chrono::seconds(1));
         if (m_stopping) break;
+
+        // Re-checked every tick, not just while the I2P session is down:
+        // pirated can rebind either proxy to a different port at any
+        // restart (see SetRpcCredentials' comment), and the I2P session
+        // object doesn't necessarily notice its bridge died until enough
+        // dials have failed against it - polling the authoritative address
+        // directly catches a change sooner, and catches the Tor address
+        // (which has no "session" to notice anything failing) at all.
+        if (m_rpc_creds) {
+            if (auto info = QueryNetworkInfo(*m_rpc_creds, /*timeout_ms=*/5000)) {
+                if (!m_tor_proxy_explicit && info->onion_proxy) {
+                    auto current = GetProxy(Network::Tor);
+                    if (!current || !(*current == *info->onion_proxy)) {
+                        SetProxy(Network::Tor, *info->onion_proxy);
+                        fprintf(stderr, "pirate-seeder: Tor SOCKS proxy discovered via RPC (%s)\n",
+                                info->onion_proxy->ToStringIPPort().c_str());
+                    }
+                }
+                if (info->i2p_proxy) {
+                    std::unique_lock lock(m_sam_mutex);
+                    if (!(m_sam_addr == *info->i2p_proxy)) {
+                        fprintf(stderr, "pirate-seeder: I2P SAM address discovered via RPC (%s -> %s)\n",
+                                m_sam_addr.ToStringIPPort().c_str(), info->i2p_proxy->ToStringIPPort().c_str());
+                        m_sam_addr = *info->i2p_proxy;
+                        m_sam.reset();  // force a fresh session against the new address
+                        m_sam_generation++;
+                    }
+                }
+            }
+        }
 
         Service sam_addr;
         int timeout_ms;

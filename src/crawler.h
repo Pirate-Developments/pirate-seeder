@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "addrdb.h"
+#include "rpc_client.h"
 #include "sam.h"
 #include "wire.h"
 
@@ -76,6 +77,16 @@ public:
     // against the same bridge for as long as the process runs, rather than
     // only ever getting the one attempt made before Run() was called.
     void SetSamSession(std::optional<SamSession> sam, Service sam_addr, int timeout_ms = 5000);
+
+    // Optional: if set, the same background loop that retries the I2P SAM
+    // session also periodically calls pirated's getnetworkinfo RPC and
+    // adopts whatever I2P SAM / Tor SOCKS proxy addresses it reports -
+    // pirated may have reassigned either port at startup if the configured
+    // one was already taken, which a static -i2psam/-onion config (or this
+    // process's own command-line flags) can't see. `tor_proxy_explicit`
+    // means the operator passed -o/--onion directly, which always wins over
+    // whatever RPC discovery would otherwise set.
+    void SetRpcCredentials(std::optional<RpcCredentials> creds, bool tor_proxy_explicit);
 
     // Runs forever on the calling thread's own event_base, pulling work
     // from `db` and dispatching proxy dials to `dial_threads` background
@@ -123,11 +134,14 @@ private:
         Session* session;
     };
 
-    // Runs alongside the dial workers: whenever the I2P SAM session is
-    // absent or dead, periodically retries SamSession::Create() against the
-    // remembered bridge address so a seeder started before i2pd came up (or
-    // one whose session died mid-run - see the failure counter in
-    // DialWorkerLoop) recovers on its own instead of needing a restart.
+    // Runs alongside the dial workers, once every 60s: if RPC credentials
+    // are configured, refreshes the I2P/Tor proxy addresses from pirated's
+    // getnetworkinfo (see SetRpcCredentials); then, whenever the I2P SAM
+    // session is absent or dead, retries SamSession::Create() against the
+    // (possibly just-updated) bridge address, so a seeder started before
+    // i2pd came up - or one whose session died mid-run, see the failure
+    // counter in DialWorkerLoop - recovers on its own instead of needing a
+    // restart.
     void I2PReconnectLoop();
 
     Options m_opts;
@@ -161,6 +175,11 @@ private:
     // lookup misses, tunnel build failures); this many in a row is treated
     // as "the session itself is probably dead" and forces a reconnect.
     static constexpr int kI2PFailureThreshold = 8;
+
+    // Set once via SetRpcCredentials, read-only after that (no mutex needed
+    // - only I2PReconnectLoop ever reads it, after Run() has started).
+    std::optional<RpcCredentials> m_rpc_creds;
+    bool m_tor_proxy_explicit = false;
 
     // Tor has no persistent session - each dial makes a fresh SOCKS5
     // CONNECT to the proxy - so "status" here just means "did the most

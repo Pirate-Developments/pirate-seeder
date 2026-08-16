@@ -251,21 +251,24 @@ int main(int argc, char** argv) {
     if (!o.ipv4_proxy.empty()) SetProxy(Network::IPv4, Service(o.ipv4_proxy, 9050));
     if (!o.ipv6_proxy.empty()) SetProxy(Network::IPv6, Service(o.ipv6_proxy, 9050));
 
-    // I2P SAM bridge: explicit --i2p-sam wins; otherwise try to learn it
-    // from a local pirated's PIRATE.conf (same -i2psam key lightwalletd
-    // reads), falling back to i2pd's own default.
-    std::string sam_addr_str = o.i2p_sam;
-    if (sam_addr_str.empty()) {
-        std::string conf_path = o.pirate_conf_path;
-        if (conf_path.empty()) {
-            const char* home = getenv("HOME");
-            if (home) conf_path = std::string(home) + "/.komodo/PIRATE/PIRATE.conf";
-        }
-        if (!conf_path.empty()) {
-            auto conf = PirateConf::Load(conf_path);
-            if (conf.Loaded()) sam_addr_str = conf.Get("i2psam");
-        }
+    // Resolve PIRATE.conf once - used below both for I2P SAM discovery and
+    // for RPC credentials (getnetworkinfo-based Tor/I2P proxy discovery).
+    std::string conf_path = o.pirate_conf_path;
+    if (conf_path.empty()) {
+        const char* home = getenv("HOME");
+        if (home) conf_path = std::string(home) + "/.komodo/PIRATE/PIRATE.conf";
     }
+    PirateConf conf;
+    if (!conf_path.empty()) conf = PirateConf::Load(conf_path);
+
+    // I2P SAM bridge: explicit --i2p-sam wins; otherwise try to learn it
+    // from PIRATE.conf's -i2psam (same key lightwalletd reads), falling
+    // back to i2pd's own default. Either way, this is only the *starting*
+    // guess - if RPC credentials are available below, the crawler's
+    // background loop replaces it with pirated's actual answer once it can
+    // ask, which also catches a port pirated reassigned at startup.
+    std::string sam_addr_str = o.i2p_sam;
+    if (sam_addr_str.empty() && conf.Loaded()) sam_addr_str = conf.Get("i2psam");
     if (sam_addr_str.empty()) sam_addr_str = "127.0.0.1:7656";
     std::optional<SamSession> sam;
     if (auto session = SamSession::Create(Service(sam_addr_str, 7656), 5000)) {
@@ -291,6 +294,25 @@ int main(int argc, char** argv) {
     crawl_opts.debug = o.debug;
     Crawler crawler(crawl_opts, db);
     crawler.SetSamSession(std::move(sam), Service(sam_addr_str, 7656), 5000);
+
+    // RPC-based Tor/I2P proxy discovery: only possible if PIRATE.conf gave
+    // us all three of rpcuser/rpcpassword/rpcport - rpcport in particular
+    // isn't guessed, since (unlike the P2P port) it has no chain-derived
+    // default to fall back to; if it's not explicitly configured, RPC
+    // discovery is skipped rather than guessing and potentially talking to
+    // the wrong service.
+    bool tor_proxy_explicit = !o.tor_proxy.empty();
+    std::string rpc_user = conf.Get("rpcuser"), rpc_password = conf.Get("rpcpassword"), rpc_port_str = conf.Get("rpcport");
+    if (conf.Loaded() && !rpc_user.empty() && !rpc_password.empty() && !rpc_port_str.empty()) {
+        RpcCredentials creds;
+        creds.addr = Service(conf.Get("rpcbind", "127.0.0.1"), static_cast<uint16_t>(std::strtoul(rpc_port_str.c_str(), nullptr, 10)));
+        creds.user = rpc_user;
+        creds.password = rpc_password;
+        printf("Tor/I2P proxy auto-discovery via pirated RPC at %s\n", creds.addr.ToStringIPPort().c_str());
+        crawler.SetRpcCredentials(std::move(creds), tor_proxy_explicit);
+    } else {
+        crawler.SetRpcCredentials(std::nullopt, tor_proxy_explicit);
+    }
 
     std::vector<std::unique_ptr<DnsServer>> dns_servers;
     std::vector<struct event_base*> dns_bases;

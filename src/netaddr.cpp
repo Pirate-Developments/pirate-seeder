@@ -472,7 +472,6 @@ Socket ConnectSocketBlocking(const Service& addr, int timeout_ms) {
     return sock;
 }
 
-namespace {
 bool RecvExact(int fd, void* buf, size_t len, int timeout_ms) {
     size_t got = 0;
     auto* p = static_cast<uint8_t*>(buf);
@@ -495,7 +494,6 @@ bool SendAll(int fd, const void* buf, size_t len) {
     }
     return true;
 }
-}  // namespace
 
 bool Socks5Handshake(int fd, const Service& dest, int timeout_ms) {
     const std::string host = dest.Addr().ToString();
