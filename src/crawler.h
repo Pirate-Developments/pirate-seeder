@@ -143,6 +143,13 @@ private:
     // single method, never mutated again).
     mutable std::shared_mutex m_sam_mutex;
     std::optional<SamSession> m_sam;
+    // Bumped every time m_sam is replaced (SetSamSession, I2PReconnectLoop,
+    // or a dial-worker's own failure-triggered reset). Lets a dial-worker
+    // that observed a session failing, then had to drop its shared_lock to
+    // acquire an exclusive one, confirm nobody already replaced that same
+    // session (e.g. I2PReconnectLoop, racing it) before tearing it down -
+    // otherwise it could destroy a session that was already fixed.
+    std::atomic<uint64_t> m_sam_generation{0};
     Service m_sam_addr;
     int m_sam_connect_timeout_ms = 5000;
     std::atomic<int> m_i2p_consecutive_dial_failures{0};

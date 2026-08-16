@@ -61,7 +61,12 @@ public:
     size_t Remaining() const { return m_len - m_pos; }
 
     void Need(size_t n) const {
-        if (m_pos + n > m_len) throw std::out_of_range("ByteReader: underflow");
+        // Written as `n > m_len - m_pos` rather than `m_pos + n > m_len`:
+        // the latter lets an attacker-controlled `n` close to SIZE_MAX wrap
+        // `m_pos + n` back down to a small value, bypassing the check
+        // entirely. `m_len - m_pos` can't underflow (m_pos <= m_len is
+        // maintained by every accessor), so this form is safe for any `n`.
+        if (n > m_len - m_pos) throw std::out_of_range("ByteReader: underflow");
     }
 
     uint8_t U8() { Need(1); return m_data[m_pos++]; }
@@ -96,8 +101,14 @@ public:
         return out;
     }
 
-    std::string Str() {
+    // `max_len` bounds bytes actually copied out, same as Raw(n)'s callers
+    // are expected to pre-check `n` themselves - Need(len) alone only rules
+    // out reading past the buffer, not an attacker declaring a technically
+    // in-buffer-sized-but-absurd length (e.g. claiming the rest of a 4MB
+    // message payload is one field) to force a large allocation/copy.
+    std::string Str(uint64_t max_len = UINT64_MAX) {
         uint64_t len = CompactSize();
+        if (len > max_len) throw std::out_of_range("ByteReader: string exceeds max_len");
         Need(len);
         std::string s(reinterpret_cast<const char*>(m_data + m_pos), len);
         m_pos += len;

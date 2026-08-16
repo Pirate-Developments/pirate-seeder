@@ -11,8 +11,8 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <openssl/evp.h>
+#include <poll.h>
 #include <stdexcept>
-#include <sys/select.h>
 #include <unistd.h>
 
 namespace seeder {
@@ -456,11 +456,12 @@ Socket ConnectSocketBlocking(const Service& addr, int timeout_ms) {
     Socket sock = ConnectSocketDirect(addr);
     if (!sock.Valid()) return Socket();
 
-    fd_set set;
-    FD_ZERO(&set);
-    FD_SET(sock.Get(), &set);
-    struct timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-    if (select(sock.Get() + 1, nullptr, &set, nullptr, &tv) != 1) return Socket();
+    // POLLOUT is what a successful connect() reports, but a failed one can
+    // surface as POLLERR/POLLHUP instead (platform-dependent) - accept any
+    // of them and let the SO_ERROR check below sort out which it was, same
+    // as the old select()-on-writability approach did implicitly.
+    struct pollfd pfd{sock.Get(), POLLOUT, 0};
+    if (poll(&pfd, 1, timeout_ms) != 1 || !(pfd.revents & (POLLOUT | POLLERR | POLLHUP))) return Socket();
 
     int err = 0;
     socklen_t len = sizeof(err);
@@ -476,11 +477,8 @@ bool RecvExact(int fd, void* buf, size_t len, int timeout_ms) {
     size_t got = 0;
     auto* p = static_cast<uint8_t*>(buf);
     while (got < len) {
-        fd_set set;
-        FD_ZERO(&set);
-        FD_SET(fd, &set);
-        struct timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-        if (select(fd + 1, &set, nullptr, nullptr, &tv) <= 0) return false;
+        struct pollfd pfd{fd, POLLIN, 0};
+        if (poll(&pfd, 1, timeout_ms) <= 0) return false;
         ssize_t n = recv(fd, p + got, len - got, 0);
         if (n <= 0) return false;
         got += static_cast<size_t>(n);

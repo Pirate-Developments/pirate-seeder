@@ -293,27 +293,35 @@ int main(int argc, char** argv) {
     crawler.SetSamSession(std::move(sam), Service(sam_addr_str, 7656), 5000);
 
     std::vector<std::unique_ptr<DnsServer>> dns_servers;
+    std::vector<struct event_base*> dns_bases;
     std::vector<std::thread> dns_threads;
-    struct event_base* dns_base = nullptr;
     if (!o.ns.empty()) {
         evthread_use_pthreads();
-        dns_base = event_base_new();
         DnsServer::Options dns_opts;
         dns_opts.host = o.host;
         dns_opts.ns = o.ns;
         dns_opts.mbox = o.mbox;
         dns_opts.port = o.dns_port;
         dns_opts.filter_whitelist = o.filter_whitelist;
+        // Each instance gets its own event_base + dispatch thread rather
+        // than sharing one base across all of them - SO_REUSEPORT gives
+        // every instance its own kernel-side socket queue, but that only
+        // pays off if a separate thread/core is actually draining each one
+        // in parallel. Sharing a single event_base here used to mean
+        // --dnsthreads bought more listening sockets but not more
+        // concurrent processing: still just one thread, serialized.
         for (int i = 0; i < o.dns_threads; i++) {
+            struct event_base* base = event_base_new();
             auto server = std::make_unique<DnsServer>(dns_opts, db);
-            if (!server->Start(dns_base)) {
+            if (!server->Start(base)) {
                 fprintf(stderr, "Failed to start DNS server instance %d (need root/CAP_NET_BIND_SERVICE for port %u?)\n", i, o.dns_port);
                 return 1;
             }
+            dns_bases.push_back(base);
             dns_servers.push_back(std::move(server));
+            dns_threads.emplace_back([base] { event_base_dispatch(base); });
         }
         printf("DNS server: %d instance(s) for %s (ns %s) on port %u\n", o.dns_threads, o.host.c_str(), o.ns.c_str(), o.dns_port);
-        dns_threads.emplace_back([dns_base] { event_base_dispatch(dns_base); });
     }
 
     std::thread seeder_thread(SeederThread, &db, params.default_port);
@@ -326,12 +334,12 @@ int main(int argc, char** argv) {
 
     printf("\nShutting down...\n");
     crawler.Stop();
-    if (dns_base) event_base_loopexit(dns_base, nullptr);
+    for (auto* base : dns_bases) event_base_loopexit(base, nullptr);
     crawler_thread.join();
     for (auto& t : dns_threads) t.join();
     seeder_thread.join();
     stats_thread.join();
     dumper_thread.join();
-    if (dns_base) event_base_free(dns_base);
+    for (auto* base : dns_bases) event_base_free(base);
     return 0;
 }

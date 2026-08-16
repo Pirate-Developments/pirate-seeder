@@ -183,10 +183,14 @@ private:
 // writability to find out whether it succeeded.
 Socket ConnectSocketDirect(const Service& addr);
 
-// Same, but blocks (via select()) until the connection succeeds, fails, or
+// Same, but blocks (via poll()) until the connection succeeds, fails, or
 // `timeout_ms` elapses, returning a connected blocking-mode socket or an
 // invalid one. For use by the small blocking-dial worker pool (SOCKS5/SAM
-// handshakes), not the main event loop.
+// handshakes), not the main event loop. Deliberately poll()-based rather
+// than select(): with -t/--threads raised well above its default (up to
+// 4000, all opening real sockets), this process's fd numbers routinely run
+// past 1024, and select()'s fd_set is a fixed-size bitmap sized for exactly
+// that - FD_SET on an fd >= FD_SETSIZE overruns it. poll() has no such limit.
 Socket ConnectSocketBlocking(const Service& addr, int timeout_ms);
 
 // Synchronously performs a SOCKS5 CONNECT handshake for `dest` (any network,

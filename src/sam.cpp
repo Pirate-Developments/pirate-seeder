@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <map>
-#include <sys/select.h>
+#include <poll.h>
 #include <unistd.h>
 
 namespace seeder {
@@ -27,11 +27,8 @@ bool SendLine(int fd, const std::string& line) {
 std::optional<std::string> RecvLine(int fd, int timeout_ms) {
     std::string line;
     while (line.size() < 4096) {
-        fd_set set;
-        FD_ZERO(&set);
-        FD_SET(fd, &set);
-        struct timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-        if (select(fd + 1, &set, nullptr, nullptr, &tv) != 1) return std::nullopt;
+        struct pollfd pfd{fd, POLLIN, 0};
+        if (poll(&pfd, 1, timeout_ms) != 1) return std::nullopt;
         char c;
         ssize_t n = recv(fd, &c, 1, 0);
         if (n <= 0) return std::nullopt;

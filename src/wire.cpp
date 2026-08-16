@@ -190,7 +190,7 @@ VersionPayload ParseVersionPayload(const std::vector<uint8_t>& payload) {
         ReadCAddressV1(r, /*with_time=*/false);  // addrFrom
         r.U64LE();                               // nonce
     }
-    if (r.Remaining() > 0) v.subver = r.Str();
+    if (r.Remaining() > 0) v.subver = r.Str(kMaxSubverLength);
     if (r.Remaining() > 0) v.start_height = r.I32LE();
     // fRelay, if present, isn't needed by a crawler.
     return v;

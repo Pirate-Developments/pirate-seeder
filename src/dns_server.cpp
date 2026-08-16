@@ -118,7 +118,12 @@ void WriteRecordHeader(ByteWriter& w, uint16_t question_offset, QType type, int 
 void WriteRecordA(ByteWriter& w, uint16_t q_off, int ttl, const NetAddr& ip) {
     WriteRecordHeader(w, q_off, QType::A, ttl);
     WriteU16BE(w, 4);
-    struct in_addr a;
+    // Zero-initialized: GetInAddr() only fills `a` when `ip` is actually
+    // IPv4, leaving it untouched on a type mismatch. Callers are only
+    // supposed to reach here after checking IsIPv4(), but this keeps a
+    // future caller mistake from writing uninitialized stack bytes onto the
+    // wire as a forged record instead of an all-zeros one.
+    struct in_addr a{};
     ip.GetInAddr(&a);
     w.Raw(reinterpret_cast<const uint8_t*>(&a), 4);
 }
@@ -126,7 +131,7 @@ void WriteRecordA(ByteWriter& w, uint16_t q_off, int ttl, const NetAddr& ip) {
 void WriteRecordAAAA(ByteWriter& w, uint16_t q_off, int ttl, const NetAddr& ip) {
     WriteRecordHeader(w, q_off, QType::AAAA, ttl);
     WriteU16BE(w, 16);
-    struct in6_addr a;
+    struct in6_addr a{};  // see WriteRecordA's comment
     ip.GetIn6Addr(&a);
     w.Raw(reinterpret_cast<const uint8_t*>(&a), 16);
 }

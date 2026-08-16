@@ -60,6 +60,7 @@ void Crawler::SetSamSession(std::optional<SamSession> sam, Service sam_addr, int
     m_i2p_last_attempt = now;
     if (sam) m_i2p_last_success = now;
     m_sam = std::move(sam);
+    m_sam_generation++;
     m_sam_addr = sam_addr;
     m_sam_connect_timeout_ms = timeout_ms;
 }
@@ -200,6 +201,7 @@ void Crawler::DialWorkerLoop() {
 
         if (net == Network::I2P) {
             std::shared_lock lock(m_sam_mutex);
+            uint64_t seen_gen = m_sam_generation;
             if (m_sam && m_sam->Valid()) {
                 if (auto stream = m_sam->Connect(s->target.service.Addr().ToString(), timeout_ms)) {
                     sock = std::move(*stream);
@@ -212,7 +214,14 @@ void Crawler::DialWorkerLoop() {
                     // tell) - drop it so I2PReconnectLoop re-establishes one.
                     lock.unlock();
                     std::unique_lock ulock(m_sam_mutex);
-                    m_sam.reset();
+                    // Only tear down the session actually observed failing -
+                    // if it's already been replaced (e.g. I2PReconnectLoop
+                    // winning the race) since the shared_lock was released,
+                    // leave the new one alone rather than discarding it.
+                    if (m_sam_generation == seen_gen) {
+                        m_sam.reset();
+                        m_sam_generation++;
+                    }
                     m_i2p_consecutive_dial_failures = 0;
                 }
             }
@@ -261,6 +270,7 @@ void Crawler::I2PReconnectLoop() {
 
         std::unique_lock lock(m_sam_mutex);
         m_sam = std::move(session);
+        m_sam_generation++;
         m_i2p_last_success = time(nullptr);
         fprintf(stderr, "pirate-seeder: I2P SAM bridge reconnected (%s)\n", sam_addr.ToStringIPPort().c_str());
     }

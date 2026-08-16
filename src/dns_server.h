@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <event2/event.h>
 #include <map>
@@ -47,6 +48,8 @@ public:
     // registers a read event on `base`. Returns false on failure.
     bool Start(struct event_base* base);
 
+    // Read from StatsThread, a different thread than the one that increments
+    // these (the event-loop thread running OnReadable) - hence atomic.
     uint64_t RequestCount() const { return m_request_count; }
     uint64_t DbQueryCount() const { return m_db_query_count; }
 
@@ -73,8 +76,8 @@ private:
     AddrDb& m_db;
     Socket m_socket;
     struct event* m_event = nullptr;
-    uint64_t m_request_count = 0;
-    uint64_t m_db_query_count = 0;
+    std::atomic<uint64_t> m_request_count{0};
+    std::atomic<uint64_t> m_db_query_count{0};
 
     std::mutex m_cache_mutex;
     std::map<uint64_t, Cache> m_cache;

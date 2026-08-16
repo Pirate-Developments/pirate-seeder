@@ -63,6 +63,10 @@ inline constexpr uint64_t kNodeNetwork = 1;
 // version/verack/sendaddrv2/getaddr/addr/addrv2 reply, protecting against a
 // peer that lies about a message's size to force a large allocation.
 inline constexpr uint32_t kMaxMessageSize = 4 * 1024 * 1024;
+// Matches Bitcoin Core's MAX_SUBVERSION_LENGTH - a peer's user-agent string
+// has no legitimate reason to be long, and without a cap here a peer could
+// otherwise burn up to the full kMaxMessageSize on this one field.
+inline constexpr uint64_t kMaxSubverLength = 256;
 
 constexpr size_t kCommandSize = 12;
 constexpr size_t kHeaderSize = 4 + kCommandSize + 4 + 4;
