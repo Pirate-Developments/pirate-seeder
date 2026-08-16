@@ -5,6 +5,7 @@
 
 #include "crawler.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <event2/buffer.h>
@@ -53,6 +54,16 @@ Crawler::Crawler(Options opts, AddrDb& db) : m_opts(std::move(opts)), m_db(db) {
     SSL_CTX_set_verify(m_tls_ctx, SSL_VERIFY_NONE, nullptr);
 }
 
+void Crawler::SetSamSession(std::optional<SamSession> sam, Service sam_addr, int timeout_ms) {
+    std::unique_lock lock(m_sam_mutex);
+    int64_t now = time(nullptr);
+    m_i2p_last_attempt = now;
+    if (sam) m_i2p_last_success = now;
+    m_sam = std::move(sam);
+    m_sam_addr = sam_addr;
+    m_sam_connect_timeout_ms = timeout_ms;
+}
+
 Crawler::~Crawler() {
     if (m_refill_timer) event_free(m_refill_timer);
     if (m_base) event_base_free(m_base);
@@ -74,6 +85,7 @@ void Crawler::Run(int dial_threads) {
     m_base = event_base_new();
 
     for (int i = 0; i < dial_threads; i++) m_dial_threads.emplace_back([this] { DialWorkerLoop(); });
+    m_i2p_reconnect_thread = std::thread([this] { I2PReconnectLoop(); });
 
     struct timeval tv{1, 0};
     m_refill_timer = event_new(m_base, -1, EV_PERSIST, &Crawler::RefillTimerCb, this);
@@ -87,6 +99,7 @@ void Crawler::Run(int dial_threads) {
     }
     m_dial_queue_cv.notify_all();
     for (auto& t : m_dial_threads) t.join();
+    m_i2p_reconnect_thread.join();
 
     // Anything still in flight when the loop exited never got to
     // FinishSession - clean it up explicitly rather than leaking it.
@@ -116,9 +129,16 @@ void Crawler::ScheduleMore() {
             skip.push_back(target.service);
             continue;
         }
-        if (net == Network::I2P && (!m_sam || !m_sam->Valid())) {
-            skip.push_back(target.service);
-            continue;
+        if (net == Network::I2P) {
+            bool sam_ready;
+            {
+                std::shared_lock lock(m_sam_mutex);
+                sam_ready = m_sam && m_sam->Valid();
+            }
+            if (!sam_ready) {
+                skip.push_back(target.service);
+                continue;
+            }
         }
         m_in_flight++;
         StartSession(target);
@@ -179,10 +199,37 @@ void Crawler::DialWorkerLoop() {
         Socket sock;
 
         if (net == Network::I2P) {
-            if (auto stream = m_sam->Connect(s->target.service.Addr().ToString(), timeout_ms)) sock = std::move(*stream);
+            std::shared_lock lock(m_sam_mutex);
+            if (m_sam && m_sam->Valid()) {
+                if (auto stream = m_sam->Connect(s->target.service.Addr().ToString(), timeout_ms)) {
+                    sock = std::move(*stream);
+                    m_i2p_consecutive_dial_failures = 0;
+                    m_i2p_last_success = time(nullptr);
+                } else if (m_i2p_consecutive_dial_failures.fetch_add(1) + 1 >= kI2PFailureThreshold) {
+                    // Enough dials have failed in a row that the session
+                    // itself is the likely culprit (a dead SAM control
+                    // connection doesn't fail loudly - Valid() alone can't
+                    // tell) - drop it so I2PReconnectLoop re-establishes one.
+                    lock.unlock();
+                    std::unique_lock ulock(m_sam_mutex);
+                    m_sam.reset();
+                    m_i2p_consecutive_dial_failures = 0;
+                }
+            }
         } else if (auto proxy = GetProxy(net)) {
             Socket psock = ConnectSocketBlocking(*proxy, timeout_ms);
-            if (psock.Valid() && Socks5Handshake(psock.Get(), s->target.service, timeout_ms)) sock = std::move(psock);
+            bool proxy_reached = psock.Valid();
+            if (proxy_reached && Socks5Handshake(psock.Get(), s->target.service, timeout_ms)) sock = std::move(psock);
+            if (net == Network::Tor) {
+                m_tor_last_attempt = time(nullptr);
+                if (proxy_reached) {
+                    m_tor_up = true;
+                    m_tor_last_success = time(nullptr);
+                    m_tor_consecutive_failures = 0;
+                } else if (m_tor_consecutive_failures.fetch_add(1) + 1 >= kTorDownThreshold) {
+                    m_tor_up = false;
+                }
+            }
         }
 
         s->dial_fd = sock.Release();
@@ -190,6 +237,53 @@ void Crawler::DialWorkerLoop() {
             s->end_reason = (net == Network::I2P) ? "SAM connect failed" : "SOCKS5 connect/handshake failed";
         event_base_once(m_base, -1, EV_TIMEOUT, &Crawler::DialCompleteCb, s, nullptr);
     }
+}
+
+void Crawler::I2PReconnectLoop() {
+    constexpr int kRetryIntervalSeconds = 60;
+    while (!m_stopping) {
+        for (int i = 0; i < kRetryIntervalSeconds && !m_stopping; i++) std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (m_stopping) break;
+
+        Service sam_addr;
+        int timeout_ms;
+        {
+            std::shared_lock lock(m_sam_mutex);
+            if (m_sam && m_sam->Valid()) continue;  // already up, nothing to do
+            sam_addr = m_sam_addr;
+            timeout_ms = m_sam_connect_timeout_ms;
+        }
+
+        m_i2p_last_attempt = time(nullptr);
+        m_i2p_reconnect_attempts++;
+        auto session = SamSession::Create(sam_addr, timeout_ms);
+        if (!session) continue;
+
+        std::unique_lock lock(m_sam_mutex);
+        m_sam = std::move(session);
+        m_i2p_last_success = time(nullptr);
+        fprintf(stderr, "pirate-seeder: I2P SAM bridge reconnected (%s)\n", sam_addr.ToStringIPPort().c_str());
+    }
+}
+
+Crawler::ProxyStatus Crawler::GetTorStatus() const {
+    ProxyStatus st;
+    st.up = m_tor_up;
+    st.last_attempt = m_tor_last_attempt;
+    st.last_success = m_tor_last_success;
+    return st;
+}
+
+Crawler::ProxyStatus Crawler::GetI2PStatus() const {
+    ProxyStatus st;
+    {
+        std::shared_lock lock(m_sam_mutex);
+        st.up = m_sam && m_sam->Valid();
+    }
+    st.last_attempt = m_i2p_last_attempt;
+    st.last_success = m_i2p_last_success;
+    st.reconnect_attempts = m_i2p_reconnect_attempts;
+    return st;
 }
 
 void Crawler::DialCompleteCb(evutil_socket_t, short, void* arg) {

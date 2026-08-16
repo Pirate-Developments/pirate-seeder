@@ -73,6 +73,16 @@ public:
 
 struct AddrDbStats {
     int banned = 0, avail = 0, tracked = 0, new_ = 0, good = 0, age = 0;
+
+    // Address-distribution breakdown by network, so an operator can see e.g.
+    // whether the Tor/I2P share of the good set actually reflects a working
+    // crawl there rather than 0 good addresses hiding behind an aggregate
+    // "good" count made up entirely of IPv4 peers.
+    struct NetworkCounts {
+        int avail = 0;  // addresses known in this network (any state)
+        int good = 0;   // of those, currently answered out to DNS queries
+    };
+    NetworkCounts ipv4, ipv6, tor, i2p;
 };
 
 struct CrawlResult {

@@ -308,6 +308,19 @@ void AddrDb::GetStats(AddrDbStats& out) const {
     out.good = static_cast<int>(m_good_id.size());
     out.new_ = static_cast<int>(m_unknown_id.size());
     out.age = m_our_id.empty() ? 0 : static_cast<int>(time(nullptr) - m_id_to_info.at(m_our_id.front()).our_last_try);
+
+    for (const auto& [id, info] : m_id_to_info) {
+        AddrDbStats::NetworkCounts* net_counts = nullptr;
+        switch (info.ip.GetNetwork()) {
+            case Network::IPv4: net_counts = &out.ipv4; break;
+            case Network::IPv6: net_counts = &out.ipv6; break;
+            case Network::Tor:  net_counts = &out.tor;  break;
+            case Network::I2P:  net_counts = &out.i2p;  break;
+            default: continue;  // Unroutable entries aren't kept in m_id_to_info anyway
+        }
+        net_counts->avail++;
+        if (m_good_id.count(id)) net_counts->good++;
+    }
 }
 
 void AddrDb::ResetIgnores() {

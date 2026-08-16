@@ -40,6 +40,7 @@
 #include <openssl/ssl.h>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <thread>
 #include <vector>
 
@@ -68,14 +69,33 @@ public:
     Crawler(Options opts, AddrDb& db);
     ~Crawler();
 
-    // Must be called before Run() if I2P crawling should be enabled.
-    void SetSamSession(std::optional<SamSession> sam) { m_sam = std::move(sam); }
+    // Must be called before Run(). `sam` is the already-established session
+    // from the caller's initial SamSession::Create() attempt (may be
+    // nullopt if that failed); `sam_addr`/`timeout_ms` are remembered so
+    // Run()'s background reconnect loop can keep retrying SamSession::Create
+    // against the same bridge for as long as the process runs, rather than
+    // only ever getting the one attempt made before Run() was called.
+    void SetSamSession(std::optional<SamSession> sam, Service sam_addr, int timeout_ms = 5000);
 
     // Runs forever on the calling thread's own event_base, pulling work
     // from `db` and dispatching proxy dials to `dial_threads` background
     // workers. Returns only on Stop().
     void Run(int dial_threads);
     void Stop();
+
+    // Point-in-time connectivity snapshot for the periodic stats line.
+    // `reconnect_attempts` is I2P-only (always 0 for Tor, which has no
+    // persistent session to reconnect - each dial just redials the SOCKS5
+    // proxy fresh, so its own retry already happens through the normal
+    // crawl/backoff cycle).
+    struct ProxyStatus {
+        bool up = false;
+        int64_t last_success = 0;  // unix time, 0 = never
+        int64_t last_attempt = 0;  // unix time, 0 = never
+        uint64_t reconnect_attempts = 0;
+    };
+    ProxyStatus GetTorStatus() const;
+    ProxyStatus GetI2PStatus() const;
 
 private:
     struct Session;
@@ -103,12 +123,48 @@ private:
         Session* session;
     };
 
+    // Runs alongside the dial workers: whenever the I2P SAM session is
+    // absent or dead, periodically retries SamSession::Create() against the
+    // remembered bridge address so a seeder started before i2pd came up (or
+    // one whose session died mid-run - see the failure counter in
+    // DialWorkerLoop) recovers on its own instead of needing a restart.
+    void I2PReconnectLoop();
+
     Options m_opts;
     AddrDb& m_db;
     struct event_base* m_base = nullptr;
     struct event* m_refill_timer = nullptr;
-    std::optional<SamSession> m_sam;
     SSL_CTX* m_tls_ctx = nullptr;
+
+    // m_sam is read by every dial-worker thread (DialWorkerLoop) and the
+    // event-loop thread (ScheduleMore), and now also written by
+    // I2PReconnectLoop whenever it recreates a dead session - hence the
+    // shared_mutex, where it used to need none (set once before Run(), by a
+    // single method, never mutated again).
+    mutable std::shared_mutex m_sam_mutex;
+    std::optional<SamSession> m_sam;
+    Service m_sam_addr;
+    int m_sam_connect_timeout_ms = 5000;
+    std::atomic<int> m_i2p_consecutive_dial_failures{0};
+    std::atomic<int64_t> m_i2p_last_attempt{0};
+    std::atomic<int64_t> m_i2p_last_success{0};
+    std::atomic<uint64_t> m_i2p_reconnect_attempts{0};
+    // A handful of failed I2P dials in a row is normal (I2P peers routinely
+    // time out for reasons unrelated to the SAM bridge itself - LeaseSet
+    // lookup misses, tunnel build failures); this many in a row is treated
+    // as "the session itself is probably dead" and forces a reconnect.
+    static constexpr int kI2PFailureThreshold = 8;
+
+    // Tor has no persistent session - each dial makes a fresh SOCKS5
+    // CONNECT to the proxy - so "status" here just means "did the most
+    // recent attempt to reach the proxy itself succeed", tracked with a
+    // little hysteresis (immediate up on any success, a few in a row before
+    // flipping to down) so one blip doesn't flap the reported status.
+    std::atomic<bool> m_tor_up{false};
+    std::atomic<int> m_tor_consecutive_failures{0};
+    std::atomic<int64_t> m_tor_last_attempt{0};
+    std::atomic<int64_t> m_tor_last_success{0};
+    static constexpr int kTorDownThreshold = 3;
 
     std::atomic<int> m_in_flight{0};
     std::atomic<bool> m_stopping{false};
@@ -121,6 +177,7 @@ private:
     std::condition_variable m_dial_queue_cv;
     std::deque<PendingDial> m_dial_queue;
     std::vector<std::thread> m_dial_threads;
+    std::thread m_i2p_reconnect_thread;
 };
 
 }  // namespace seeder

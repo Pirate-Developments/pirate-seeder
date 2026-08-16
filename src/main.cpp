@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <event2/thread.h>
 #include <getopt.h>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -173,7 +174,22 @@ void SeederThread(AddrDb* db, uint16_t port) {
     }
 }
 
-void StatsThread(AddrDb* db, const std::vector<std::unique_ptr<DnsServer>>* dns) {
+// "up"/"down (Ns ago)"/"never connected"/"not configured", for the Tor and
+// I2P fields of the stats line. `configured` is Tor-specific (no -o flag ==
+// nothing to report on); I2P is always attempted (falls back to i2pd's
+// default bridge address even with no explicit flag), so callers pass true
+// for it.
+std::string FormatProxyStatus(bool configured, const Crawler::ProxyStatus& st, time_t now) {
+    if (!configured) return "not configured";
+    if (st.last_attempt == 0) return "not yet tested";
+    if (st.up) return "up";
+    std::string s = st.last_success ? "down (last ok " + std::to_string(now - st.last_success) + "s ago)"
+                                     : "down (never connected)";
+    if (st.reconnect_attempts) s += ", " + std::to_string(st.reconnect_attempts) + " reconnect attempt(s)";
+    return s;
+}
+
+void StatsThread(AddrDb* db, const std::vector<std::unique_ptr<DnsServer>>* dns, const Crawler* crawler) {
     while (!g_shutdown) {
         AddrDbStats stats;
         db->GetStats(stats);
@@ -185,10 +201,19 @@ void StatsThread(AddrDb* db, const std::vector<std::unique_ptr<DnsServer>>* dns)
         char timebuf[32];
         time_t now = time(nullptr);
         strftime(timebuf, sizeof(timebuf), "%F %T", localtime(&now));
-        printf("\r\x1b[2K%s %d/%d available (%d tried, %d new, %d active), %d banned; %llu DNS requests, %llu db queries",
+
+        std::string tor_status = FormatProxyStatus(GetProxy(Network::Tor).has_value(), crawler->GetTorStatus(), now);
+        std::string i2p_status = FormatProxyStatus(true, crawler->GetI2PStatus(), now);
+
+        printf("\r\x1b[2K%s %d/%d available (%d tried, %d new, %d active), %d banned; %llu DNS requests, %llu db queries"
+               " | by network (good/avail): ipv4 %d/%d, ipv6 %d/%d, tor %d/%d, i2p %d/%d"
+               " | tor: %s | i2p: %s",
                timebuf, stats.good, stats.avail, stats.tracked, stats.new_,
                stats.avail - stats.tracked - stats.new_, stats.banned,
-               static_cast<unsigned long long>(requests), static_cast<unsigned long long>(queries));
+               static_cast<unsigned long long>(requests), static_cast<unsigned long long>(queries),
+               stats.ipv4.good, stats.ipv4.avail, stats.ipv6.good, stats.ipv6.avail,
+               stats.tor.good, stats.tor.avail, stats.i2p.good, stats.i2p.avail,
+               tor_status.c_str(), i2p_status.c_str());
         fflush(stdout);
         for (int i = 0; i < 5 && !g_shutdown; i++) std::this_thread::sleep_for(std::chrono::seconds(1));
     }
@@ -257,6 +282,16 @@ int main(int argc, char** argv) {
         if (o.wipe_ignore) db.ResetIgnores();
     }
 
+    // Constructed here (rather than down by crawler_thread, where it used to
+    // be) so a valid pointer exists before stats_thread starts below - the
+    // periodic stats line reports Tor/I2P connectivity through it.
+    Crawler::Options crawl_opts;
+    crawl_opts.chain = chain;
+    crawl_opts.max_concurrent = o.crawl_threads;
+    crawl_opts.debug = o.debug;
+    Crawler crawler(crawl_opts, db);
+    crawler.SetSamSession(std::move(sam), Service(sam_addr_str, 7656), 5000);
+
     std::vector<std::unique_ptr<DnsServer>> dns_servers;
     std::vector<std::thread> dns_threads;
     struct event_base* dns_base = nullptr;
@@ -282,15 +317,9 @@ int main(int argc, char** argv) {
     }
 
     std::thread seeder_thread(SeederThread, &db, params.default_port);
-    std::thread stats_thread(StatsThread, &db, &dns_servers);
+    std::thread stats_thread(StatsThread, &db, &dns_servers, &crawler);
     std::thread dumper_thread(DumperThread, &db, o.db_path);
 
-    Crawler::Options crawl_opts;
-    crawl_opts.chain = chain;
-    crawl_opts.max_concurrent = o.crawl_threads;
-    crawl_opts.debug = o.debug;
-    Crawler crawler(crawl_opts, db);
-    crawler.SetSamSession(std::move(sam));
     std::thread crawler_thread([&] { crawler.Run(o.dial_threads); });
 
     while (!g_shutdown) std::this_thread::sleep_for(std::chrono::milliseconds(200));
